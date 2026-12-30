@@ -15,7 +15,7 @@ from __future__ import annotations
 import fnmatch
 import logging
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
@@ -41,6 +41,63 @@ def is_c10d_functional_node(node: fx.Node) -> bool:
 def ordered_nodes(gm: fx.GraphModule) -> dict[fx.Node, int]:
     """Map each graph node to its current topological position."""
     return {node: idx for idx, node in enumerate(gm.graph.nodes)}
+
+
+def _call_target(node: fx.Node):
+    """Return the op a call node runs, looking through ``with_effects``."""
+    if node.op != "call_function":
+        return None
+    if node.target is torch.ops.higher_order.with_effects:
+        return node.args[1]
+    return node.target
+
+
+def _op_args(node: fx.Node) -> tuple:
+    """Return the op arguments of a call node, looking through ``with_effects``."""
+    if node.target is torch.ops.higher_order.with_effects:
+        return tuple(node.args[2:])
+    return tuple(node.args)
+
+
+def has_compute(nodes: list[fx.Node]) -> bool:
+    """Return True if any movable node allocates or computes rather than only aliasing."""
+    return any(
+        isinstance(node.target, torch._ops.OpOverload)
+        and bool(node.target._schema.returns)
+        and not node.target._schema.returns[0].alias_info
+        for node in nodes
+    )
+
+
+def independent_nodes(
+    candidates: Iterable[fx.Node],
+    *,
+    blocked: set[fx.Node],
+    backward: bool,
+    movable: Callable[[fx.Node], bool],
+    fixed: tuple[fx.Node | None, ...] = (),
+) -> list[fx.Node]:
+    """Find pure work that can cross a wait (forward) or a launch (backward).
+
+    Scan away from the exchange. Keep transitive consumers of the wait or
+    producers of the launch in place. A backend may explicitly allow crossing
+    a fixed operation after checking its effects, but never move that operation.
+    """
+    filler = []
+    for node in candidates:
+        if node in fixed:
+            blocked.add(node)
+            continue
+        if not movable(node):
+            break
+        edges = node.users if backward else node.all_input_nodes
+        if blocked.isdisjoint(edges):
+            filler.append(node)
+        else:
+            blocked.add(node)
+    if backward:
+        filler.reverse()
+    return filler
 
 
 @dataclass(frozen=True)

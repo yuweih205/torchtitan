@@ -22,12 +22,19 @@ from __future__ import annotations
 import logging
 import operator
 from dataclasses import dataclass
+from itertools import takewhile
 
 import torch
 from torch import fx
 
 from torchtitan.experiments.graph_trainer.common_utils import _is_backward_node
-from torchtitan.experiments.graph_trainer.ep_pass_utils import ordered_nodes
+from torchtitan.experiments.graph_trainer.ep_pass_utils import (
+    _call_target,
+    _op_args,
+    has_compute,
+    independent_nodes,
+    ordered_nodes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,22 +75,6 @@ def _deepep_op(name: str):
         return getattr(torch.ops.deepep, name).default
     except (AttributeError, RuntimeError):
         return None
-
-
-def _call_target(node: fx.Node):
-    """Return the op a call node runs, looking through ``with_effects``."""
-    if node.op != "call_function":
-        return None
-    if node.target is torch.ops.higher_order.with_effects:
-        return node.args[1]
-    return node.target
-
-
-def _op_args(node: fx.Node) -> tuple:
-    """Return the op arguments of a call node, looking through ``with_effects``."""
-    if node.target is torch.ops.higher_order.with_effects:
-        return tuple(node.args[2:])
-    return tuple(node.args)
 
 
 def _value_producer(node: fx.Node) -> fx.Node:
@@ -195,16 +186,6 @@ def _set_new_metadata(node: fx.Node, source: fx.Node, value) -> None:
     }
     if "val" in source.meta:
         node.meta["val"] = value
-
-
-def _has_compute(nodes: list[fx.Node]) -> bool:
-    """Return True if any movable node allocates or computes rather than only aliasing."""
-    return any(
-        isinstance(node.target, torch._ops.OpOverload)
-        and bool(node.target._schema.returns)
-        and not node.target._schema.returns[0].alias_info
-        for node in nodes
-    )
 
 
 def _split_dispatch_backward(gm: fx.GraphModule, wait: fx.Node) -> fx.Node:
@@ -323,26 +304,16 @@ def _plan_window(
         # interval must stay after the wait, just like its direct consumers.
         blocked = set(nodes[order[window.launch] + 1 : wait + 1])
 
-    filler = []
-    for pos in positions:
-        node = nodes[pos]
-        if window.launch is not None and _is_backward_node(node):
-            break
-        if node is window.combine or node is window.private_write:
-            # Cross only the matched combine and its proven private scatter.
-            # Neither the write nor its consumers can move.
-            blocked.add(node)
-            continue
-        if not _is_movable(node):
-            break
-        edges = node.users if window.launch is None else node.all_input_nodes
-        if blocked.isdisjoint(edges):
-            filler.append(node)
-        else:
-            blocked.add(node)
-    if window.launch is None:
-        filler.reverse()
-    return filler
+    candidates = (nodes[i] for i in positions)
+    if window.launch is not None:
+        candidates = takewhile(lambda node: not _is_backward_node(node), candidates)
+    return independent_nodes(
+        candidates,
+        blocked=blocked,
+        backward=window.launch is None,
+        movable=_is_movable,
+        fixed=(window.combine, window.private_write),
+    )
 
 
 def deepep_overlap_pass(
@@ -365,7 +336,7 @@ def deepep_overlap_pass(
             plans.append((window, []))
             continue
         filler = _plan_window(window, nodes, order)
-        if window.launch is None and not _has_compute(filler):
+        if window.launch is None and not has_compute(filler):
             continue
         plans.append((window, filler))
 

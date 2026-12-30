@@ -173,6 +173,61 @@ repeated name in `compile.extra_passes` raises at trainer init. A replacement
 node should copy the meta of the node it replaces, which carries the fake
 value, module FQN, and forward/backward marker that later passes read.
 
+#### Overlap for an existing asynchronous exchange
+
+For native, unchunked expert parallelism, import the pass in the recipe before
+building the trainer. The import registers the pass. Selecting it is opt-in.
+
+```python
+from torchtitan.experiments.graph_trainer.exchange_overlap import all_to_all_overlap_pass
+
+config.compile.inductor_compilation = "regional"
+config.compile.extra_passes.append(all_to_all_overlap_pass.__name__)
+```
+
+This uses the existing functional all-to-all and wait operators. It only
+schedules payloads marked by GraphTrainer as EP dispatch or combine. Count
+exchanges, unmarked collectives, and chunked EP regions keep their schedules.
+
+A backend with its own FX operators can bind them in its recipe. In this
+example, the backend has already registered a launch that returns one pending
+tensor and a wait that consumes it as its second argument.
+
+```python
+import torch
+from torchtitan.experiments.graph_trainer.exchange_overlap import (
+    ExchangeOps,
+    schedule_exchange_overlap,
+)
+from torchtitan.experiments.graph_trainer.registry import register_graph_pass
+
+exchange = ExchangeOps(
+    launch=torch.ops.my_ep.launch.default,
+    wait=torch.ops.my_ep.wait.default,
+    handle_arg=1,  # wait(bias, pending)
+)
+
+@register_graph_pass
+def my_ep_overlap(gm, example_inputs):
+    return schedule_exchange_overlap(gm, exchange)
+
+config.compile.inductor_compilation = "regional"
+config.compile.extra_passes.append(my_ep_overlap.__name__)
+```
+
+- The backend supplies traceable, out-of-place operators, fake implementations,
+  any required effect ordering, and tensor lifetime and stream synchronization.
+  A synchronous collective needs an actual split implementation first.
+- Pass multiple bindings for distinct launch operators. If an operator serves
+  several purposes, supply a `match_launch(node)` predicate on the binding.
+  The pending value must feed exactly one matching wait. Ordered calls must
+  also pass the same effect token. Ambiguous pairs are left alone.
+- The pass uses GraphTrainer's backward marker. In forward it moves independent
+  compute before the wait. In backward it moves independent compute after
+  launch. Set `forward=False` or `backward=False` to disable a direction.
+  A moved operation is an opportunity for overlap. Use a device timeline to
+  measure actual concurrency.
+
 ### Expert Parallel Overlap
 
 EP overlap is an experimental graph-trainer optimization for MoE models with
