@@ -225,6 +225,11 @@ config.compile.extra_passes.append(my_ep_overlap.__name__)
 - The pass uses GraphTrainer's backward marker. In forward it moves independent
   compute before the wait. In backward it moves independent compute after
   launch. Set `forward=False` or `backward=False` to disable a direction.
+  For a backward dtype-only cast with no layer tag, the source and both
+  neighbors must agree on the backward layer before it can inherit that layer.
+  The scheduler can look past same-layer functional `new_zeros` and `index_put`
+  that build the launch payload. They stay before the launch along with their
+  dependencies. In-place updates remain barriers.
   A moved operation is an opportunity for overlap. Use a device timeline to
   measure actual concurrency.
 

@@ -122,6 +122,96 @@ class TestExchangeOverlap(TestCase):
         self.assertEqual(list(g.nodes)[2:-1], [bias, dx, launch, transposed, dw, wait])
         torch.testing.assert_close(gm(*inputs), expected, rtol=0, atol=0)
 
+    def test_backward_cast_with_missing_layer(self):
+        for case in ("missing", "wrong_source", "wrong_neighbor", "forward", "device"):
+            with self.subTest(case=case):
+                g = fx.Graph()
+                x, w = g.placeholder("x"), g.placeholder("w")
+                call = g.call_function
+                dx = call(aten.neg.default, (x,))
+                dw = call(aten.mm.default, (x, w))
+                kwargs: dict[str, fx.node.Argument] = {"dtype": torch.float32}
+                if case == "device":
+                    kwargs["device"] = torch.device("cpu")
+                cast = call(aten._to_copy.default, (dx,), kwargs)
+                launch = call(backend.launch, (cast,))
+                wait = call(backend.wait, (x, launch))
+                g.output((wait, dw))
+                for node in (dx, dw, cast, launch, wait):
+                    node.meta["autograd_backward"] = True
+                    node.meta["custom"] = {"module_fqn": "layers.3.moe"}
+                del cast.meta["custom"]
+                if case == "wrong_source":
+                    dx.meta["custom"] = {"module_fqn": "layers.2.moe"}
+                elif case == "wrong_neighbor":
+                    dw.meta["custom"] = {"module_fqn": "layers.2.moe"}
+                elif case == "forward":
+                    dx.meta["autograd_backward"] = False
+                gm = fx.GraphModule({}, g)
+                args = torch.randn(4, 4), torch.randn(4, 4)
+                expected = gm(*args)
+                original = list(g.nodes)
+                schedule_exchange_overlap(gm, backend)
+                if case == "missing":
+                    self.assertEqual(list(g.nodes)[2:-1], [dx, cast, launch, dw, wait])
+                else:
+                    self.assertEqual(list(g.nodes), original)
+                self.assertNotIn("custom", cast.meta)
+                torch.testing.assert_close(gm(*args), expected, rtol=0, atol=0)
+
+    def test_backward_launch_inputs_stay_before_launch(self):
+        for case in (
+            "compact",
+            "wait_only",
+            "mutable",
+            "unknown_index",
+            "other_device",
+            "other_layer",
+        ):
+            with self.subTest(case=case):
+                g = fx.Graph()
+                x, idx = g.placeholder("x"), g.placeholder("idx")
+                call = g.call_function
+                dx = call(aten.neg.default, (x,))
+                dw = call(aten.mm.default, (x, x))
+                zeros = call(aten.new_zeros.default, (dx, [4, 4]))
+                scatter = call(
+                    aten.index_put_.default
+                    if case == "mutable"
+                    else aten.index_put.default,
+                    (zeros, [idx], dx),
+                )
+                payload = call(aten.relu.default, (scatter,))
+                launch = call(backend.launch, (x if case == "wait_only" else payload,))
+                wait = call(
+                    backend.wait, (payload if case == "wait_only" else x, launch)
+                )
+                g.output((wait, dw, payload))
+                for node in (dx, dw, zeros, scatter, payload, launch, wait):
+                    node.meta["autograd_backward"] = True
+                    node.meta["custom"] = {"module_fqn": "layers.3.moe"}
+                args = torch.randn(4, 4), torch.arange(4)
+                dx.meta["val"] = args[0]
+                zeros.meta["val"] = args[0]
+                if case != "unknown_index":
+                    idx.meta["val"] = args[1]
+                if case == "other_device":
+                    zeros.meta["val"] = torch.empty_like(args[0], device="meta")
+                if case == "other_layer":
+                    zeros.meta["custom"] = {"module_fqn": "layers.2.moe"}
+                gm = fx.GraphModule({}, g)
+                expected = gm(*args)
+                original = list(g.nodes)
+                schedule_exchange_overlap(gm, backend)
+                if case == "compact":
+                    self.assertEqual(
+                        list(g.nodes)[2:-1],
+                        [dx, zeros, scatter, payload, launch, dw, wait],
+                    )
+                else:
+                    self.assertEqual(list(g.nodes), original)
+                torch.testing.assert_close(gm(*args), expected, rtol=0, atol=0)
+
     def test_native_only_schedules_unchunked_payloads(self):
         (schedule,) = resolve_registered_graph_passes(
             [all_to_all_overlap_pass.__name__]

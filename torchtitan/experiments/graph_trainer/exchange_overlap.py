@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import operator
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from functools import partial
 
@@ -103,6 +103,27 @@ _LOCAL_OPS = {
 }
 
 
+def _same_layer(node: fx.Node, layer: int, backward: bool) -> bool:
+    node_layer = _get_layer_id(node)
+    if node_layer == layer:
+        return True
+    # AOTAutograd can leave a dtype conversion without a module tag. Infer
+    # only for this scan, without altering metadata used by later passes.
+    if (
+        not backward
+        or layer < 0
+        or node_layer != -1
+        or node.target is not torch.ops.aten._to_copy.default
+        or len(node.args) != 1
+        or not isinstance(node.args[0], fx.Node)
+    ):
+        return False
+    return all(
+        _is_backward_node(peer) and _get_layer_id(peer) == layer
+        for peer in (node.args[0], node.prev, node.next)
+    )
+
+
 def _local_compute(
     node: fx.Node,
     *,
@@ -117,7 +138,7 @@ def _local_compute(
         or op in boundaries
         or op.namespace != "aten"
         or _is_backward_node(node) != backward
-        or _get_layer_id(node) != layer
+        or not _same_layer(node, layer, backward)
         or op._schema.is_mutable
         or node.is_impure()
         or torch.Tag.nondeterministic_seeded in op.tags
@@ -140,6 +161,73 @@ def _local_compute(
     if op is torch.ops.aten._to_copy.default:
         return set(node.kwargs) == {"dtype"}
     return op.overloadpacket.__name__ in _LOCAL_OPS and "device" not in node.kwargs
+
+
+def _functional_input(node: fx.Node) -> bool:
+    """Recognize the out-of-place scatter and allocation building a payload."""
+    if len(node.args) < 2 or not isinstance(node.args[0], fx.Node):
+        return False
+    items = node.args[1]
+    if not isinstance(items, (list, tuple)):
+        return False
+    if node.target is torch.ops.aten.index_put.default:
+        return all(
+            index is None
+            or (
+                isinstance(index, fx.Node)
+                and getattr(index.meta.get("val"), "dtype", None)
+                in (torch.int32, torch.int64, torch.bool)
+            )
+            for index in items
+        )
+    if node.target is not torch.ops.aten.new_zeros.default:
+        return False
+    source = node.args[0].meta.get("val")
+    result = node.meta.get("val")
+    return (
+        isinstance(source, torch.Tensor)
+        and isinstance(result, torch.Tensor)
+        and source.device == result.device
+        and node.kwargs.keys() <= {"dtype", "device", "layout", "pin_memory"}
+        and not node.kwargs.get("pin_memory", False)
+        and all(
+            type(size) is int
+            or (
+                isinstance(size, fx.Node) and size.target is torch.ops.aten.sym_size.int
+            )
+            for size in items
+        )
+    )
+
+
+def _fixed_launch_inputs(
+    launch: fx.Node,
+    candidates: Iterable[fx.Node],
+    movable: Callable[[fx.Node], bool],
+    boundaries: set[torch._ops.OpOverload],
+) -> tuple[fx.Node, ...]:
+    """Only cross functional producers on paths leading into this launch."""
+    layer = _get_layer_id(launch)
+    if layer < 0:
+        return ()
+    inputs = set(launch.all_input_nodes)
+    fixed = []
+    for node in candidates:
+        if not movable(node):
+            if (
+                node not in inputs
+                or node.op != "call_function"
+                or node.target in boundaries
+                or not _is_backward_node(node)
+                or _get_layer_id(node) != layer
+                or node.is_impure()
+                or not _functional_input(node)
+            ):
+                break
+            fixed.append(node)
+        if node in inputs:
+            inputs.update(node.all_input_nodes)
+    return tuple(fixed)
 
 
 def _matching_wait(launch: fx.Node, binding: ExchangeOps) -> fx.Node | None:
@@ -221,14 +309,21 @@ def schedule_exchange_overlap(
         ):
             continue
         positions = range(i - 1, -1, -1) if is_bwd else range(end + 1, len(nodes))
+        fixed: tuple[fx.Node, ...] = ()
+        if is_bwd:
+            fixed = _fixed_launch_inputs(
+                launch, (nodes[j] for j in positions), movable, boundaries
+            )
+        elif wait.target is torch.ops.higher_order.with_effects:
+            fixed = tuple(
+                user for user in wait.users if user.target is operator.getitem
+            )
         filler = independent_nodes(
             (nodes[j] for j in positions),
             blocked=set(nodes[i : end + 1]),
             backward=is_bwd,
             movable=movable,
-            fixed=tuple(user for user in wait.users if user.target is operator.getitem)
-            if wait.target is torch.ops.higher_order.with_effects
-            else (),
+            fixed=fixed,
         )
         if has_compute(filler):
             plans.append((launch, wait, filler))
